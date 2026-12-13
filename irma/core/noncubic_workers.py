@@ -160,22 +160,91 @@ def build_star_averaged_projection_components(
     return projection_components, star_counts
 
 
-# Values of an order below this fraction of its largest value are not carried to the next order. The orders are
-# unit-area densities, so such values are below 1e-300 in absolute terms as well: far below anything an ENDF file
-# stores (THERMR treats S below about 1e-98 as zero) and below what float64 holds once scaled.
+# End trimming is relative to each order's peak. Interior bins are never dropped.
 MULTIPHONON_TRIM = 1.0e-300
 
 # How the multiphonon orders are computed (Card 6h): "fft" (the default) or "direct" (exact_multiphonon_orders).
 MULTIPHONON_CONVOLUTIONS = ("fft", "direct")
 
 
+class _DirectConvolver:
+    """Full linear convolution by a fixed FP64 seed, one order at a time.
+
+    For B successive outputs we need B + len(seed) - 1 successive input
+    samples. Column j of the coefficient matrix is the reversed seed
+    starting at offset j, zero elsewhere. Each dot product therefore sums
+    the same nonnegative terms as np.convolve. Only the addition order
+    can change. The matrix and staging space belong to one row. The
+    result is valid until the next call, which may reuse its buffer.
+    """
+
+    # Trade the overlap in successive input rows against zero padding in
+    # the coefficient matrix. Keep the packed row workspace bounded even
+    # when a fine energy grid or a high order makes the support very wide.
+    _BLOCK = 128
+    _WORK_BYTES = 8 * 1024**2
+
+    def __init__(self, seed):
+        self.seed = seed
+        self.coefficients = None
+        self.capacity = 0
+        width = self._BLOCK + len(seed) - 1
+        # Count doubles for the coefficients, padded signal, packed
+        # windows and output buffer. A longer result is tiled below.
+        available = self._WORK_BYTES // 8 - self._BLOCK * width - (len(seed) - 1)
+        self.limit = available // (width + 2 * self._BLOCK)
+
+    def __call__(self, previous):
+        block = self._BLOCK
+        pad = len(self.seed) - 1
+        size = len(previous) + pad
+        count = (size + block - 1) // block
+        width = block + pad
+        # Short dots or just a few blocks do not amortize the packing.
+        # Bound extra memory independently of the order and work grid.
+        if len(self.seed) < block or count < 16 or self.limit < 16:
+            return np.convolve(previous, self.seed)
+
+        windows = np.lib.stride_tricks.sliding_window_view
+        if self.coefficients is None:
+            padded = np.pad(self.seed, block - 1)
+            self.coefficients = windows(padded, width)[:, ::-1].T.copy()
+        if min(count, self.limit) > self.capacity:
+            self.capacity = min(self.limit, count + count // 2)
+            self.signal = np.zeros(self.capacity * block + pad)
+            self.windows = windows(self.signal, width)[::block]
+            self.packed = np.empty((self.capacity, width))
+            self.output = np.empty((self.capacity, block))
+
+        # For a long order, tile the output to bound the packed workspace.
+        # Use a separate destination in this case: previous can still be
+        # a view of self.output while we read the later tiles.
+        if count <= self.capacity:
+            result = self.output[:count]
+        else:
+            result = np.empty((count, block))
+        for i in range(0, count, self.capacity):
+            target = result[i:i + self.capacity]
+            n = len(target)
+            # Outputs [start, stop) need inputs [start - pad, stop).
+            # Zero both ends, including the partial final block.
+            start = i * block
+            left = max(0, pad - start)
+            values = previous[max(0, start - pad):start + n * block]
+            self.signal[:left] = 0.0
+            self.signal[left:left + len(values)] = values
+            self.signal[left + len(values):n * block + pad] = 0.0
+            self.packed[:n] = self.windows[:n]
+            np.matmul(self.packed[:n], self.coefficients, out=target)
+        return result.reshape(-1)[:size]
+
+
 def exact_multiphonon_orders(row, de_mev, horizon, write):
     """The multiphonon orders T_n = T_1 * T_(n-1), n = 2 .. ``horizon``, of one unit-area one-phonon seed ``row``
     (a density on a signed grid with zero at its centre), by direct convolution: the "direct" method of Card 6h.
 
-    Every term of the sum is nonnegative, so each value keeps its relative precision however far it lies below the
-    peak of its order. The FFT (the default method) does not: its rounding error is a fraction of the largest value,
-    so values of an order more than about 16 decades below its peak come out as noise, zeros or negative values.
+    Every term is nonnegative, so the tail does not suffer cancellation against the peak as in an FFT.
+    Floating-point underflow and the relative end trimming below still limit the smallest values.
 
     Each order is an exact linear convolution: it is kept on the window widened by the reach of the orders still to
     come (``horizon - n`` one-phonon steps), which is all the remaining orders on the window draw from; values below
@@ -185,28 +254,39 @@ def exact_multiphonon_orders(row, de_mev, horizon, write):
     n_points = len(row)
     zero = n_points // 2
     support = np.flatnonzero(row)
+    if not len(support) or horizon < 2:
+        return
     first, last = int(support[0]), int(support[-1]) + 1
     seed = row[first:last] * de_mev                          # one-phonon masses
-    below, above = zero - first, last - 1 - zero             # reach of one phonon below and above zero, in bins
+    convolve = _DirectConvolver(seed)
+    # A one-sided seed cannot return from the far side, but this order
+    # still contributes on the window even if the next one leaves it.
+    below, above = max(0, zero - first), max(0, last - 1 - zero)
     prev = row[first:last] / row[first:last].max()
     low = first - zero                                       # energy bin of prev[0], counted from zero
     log_scale = math.log(row[first:last].max())              # the order is prev * exp(log_scale)
     for order in range(2, horizon + 1):
-        prev = np.convolve(prev, seed)
+        prev = convolve(prev)
         low += first - zero
         remaining = horizon - order
         keep_low = max(low, -zero - remaining * above)
         keep_high = min(low + len(prev) - 1, zero + remaining * below)
+        if keep_low > keep_high:
+            return
         prev = prev[keep_low - low:keep_high - low + 1]
         low = keep_low
         top = prev.max()
         if not top > 0.0:
             return
-        prev = prev / top
+        prev /= top
         log_scale += math.log(top)
-        kept = np.flatnonzero(prev >= MULTIPHONON_TRIM)
-        prev = prev[kept[0]:kept[-1] + 1]
-        low += int(kept[0])
+        # Only the endpoints matter. The peak is one, so at least one
+        # sample survives, even when there are interior zero bins.
+        if prev[0] < MULTIPHONON_TRIM or prev[-1] < MULTIPHONON_TRIM:
+            kept = prev >= MULTIPHONON_TRIM
+            start = int(kept.argmax())
+            prev = prev[start:len(prev) - int(kept[::-1].argmax())]
+            low += start
         a, b = max(0, -zero - low), min(len(prev), zero - low + 1)
         if a < b:
             with np.errstate(under="ignore"):
@@ -231,7 +311,8 @@ def precompute_directional_multiphonon_orders(
     q2_max: float | None = None,
     row_threads: int = 1,
     convolution: str = "fft",
-) -> tuple[np.ndarray, np.ndarray, "np.ndarray | None"]:
+    include_first: bool = True,
+) -> tuple[np.ndarray, np.ndarray | None]:
     """Precompute per-direction, per-atom signed self orders at unit Q^2.
 
     The unit-Q signed ``p=1`` kernel is normalized so that integrating it over
@@ -240,8 +321,10 @@ def precompute_directional_multiphonon_orders(
     convolved before the Debye-Waller and cross-section factors are applied.
 
     Returns:
-        order_tables: shape ``(n_dirs, n_atoms, max_order, n_e)`` unit-area
+        order_tables: shape ``(n_dirs, n_atoms, n_orders, n_e)`` unit-area
             signed self orders sliced to the positive-energy support.
+            By default this holds orders 1 through max_order. With
+            include_first=False only orders 2 through max_order are stored.
         order_tables_gain: ``None`` unless ``emit_gain_side``; then the same
             orders sliced to the ENERGY-GAIN window ``signed[0:start+1] =
             -e_work[::-1]`` (the negative half of the SAME signed convolution,
@@ -254,7 +337,8 @@ def precompute_directional_multiphonon_orders(
         raise ValueError(f"multiphonon convolution must be one of {MULTIPHONON_CONVOLUTIONS}, got {convolution!r}")
     n_dirs = len(directions)
     n_atoms = len(base_prefactors)
-    n_orders = max_order
+    first_order = 1 if include_first else 2
+    n_orders = max_order - first_order + 1
     n_e = positive_slice.stop - positive_slice.start
     # Gain window = the mirror (negative + zero) half of the signed grid:
     # signed[0:start+1] = -e_work[::-1]; same length as the positive window.
@@ -316,9 +400,10 @@ def precompute_directional_multiphonon_orders(
                 # Stiff/zero-displacement direction for this atom: no multiphonon support.
                 continue
             row_hat = row / area
-            order_tables[idir, atom_index, 0] = row_hat[positive_slice]
-            if order_tables_gain is not None:
-                order_tables_gain[idir, atom_index, 0] = row_hat[gain_slice]
+            if include_first:
+                order_tables[idir, atom_index, 0] = row_hat[positive_slice]
+                if order_tables_gain is not None:
+                    order_tables_gain[idir, atom_index, 0] = row_hat[gain_slice]
             pending_rows.append(row_hat)
             pending_dirs.append(idir)
             pending_atoms.append(atom_index)
@@ -329,7 +414,7 @@ def precompute_directional_multiphonon_orders(
     #   "fft" (default): T1**n for all rows at once, one batched rfft/irfft per order, each order cut to the energy
     #     window before the next is built from it. Values more than about 16 decades below an order's peak are FFT
     #     rounding noise; the writer stores negative values as zero.
-    #   "direct": exact_multiphonon_orders, row by row; exact in every value, at several times the cost. Rows are
+    #   "direct": exact_multiphonon_orders, row by row, using nonnegative sums even in the tails. Rows are
     #     independent and run on row_threads threads (spare cores of the run, see the engine) or
     #     IRMA_WORKER_THREADS, whichever is larger; the convolution releases the interpreter lock, and the result
     #     does not depend on the thread count.
@@ -380,11 +465,11 @@ def precompute_directional_multiphonon_orders(
                 full = np.fft.irfft(base_fft * prev_fft, n=n_fft, axis=-1)[:, :n_full]
                 full *= de_mev
                 prev = full[:, start:start + n_points]
-                order_tables[dir_idx[:active], atom_idx[:active], order_index - 1] = (
+                order_tables[dir_idx[:active], atom_idx[:active], order_index - first_order] = (
                     prev[:, positive_slice])
                 if order_tables_gain is not None:
                     order_tables_gain[dir_idx[:active], atom_idx[:active],
-                                      order_index - 1] = prev[:, gain_slice]
+                                      order_index - first_order] = prev[:, gain_slice]
             return order_tables, order_tables_gain
 
         positive_start, positive_stop = positive_slice.start, positive_slice.stop
@@ -396,12 +481,12 @@ def precompute_directional_multiphonon_orders(
                 stop = start + len(values)
                 lo, hi = max(start, positive_start), min(stop, positive_stop)
                 if lo < hi:
-                    order_tables[idir, iatom, order - 1, lo - positive_start:hi - positive_start] = \
+                    order_tables[idir, iatom, order - first_order, lo - positive_start:hi - positive_start] = \
                         values[lo - start:hi - start]
                 if order_tables_gain is not None:
                     lo, hi = max(start, gain_slice.start), min(stop, gain_slice.stop)
                     if lo < hi:
-                        order_tables_gain[idir, iatom, order - 1, lo - gain_slice.start:hi - gain_slice.start] = \
+                        order_tables_gain[idir, iatom, order - first_order, lo - gain_slice.start:hi - gain_slice.start] = \
                             values[lo - start:hi - start]
             exact_multiphonon_orders(pending_rows[k], de_mev, int(row_horizon[k]), write)
 
@@ -888,7 +973,9 @@ def accumulate_incoherent_multiphonon_direction_block(direction_indices: np.ndar
     state = WORKER_STATE
     emit_gain = state.get("emit_gain_side", False)
     directions = state["directions"][direction_indices]
-    order_tables, order_tables_gain = precompute_directional_multiphonon_orders(
+    # The one-phonon term was computed separately. Store only n >= 2
+    # so the contraction below can reshape the tables without copying.
+    orders_c, gain_orders_c = precompute_directional_multiphonon_orders(
         directions,
         state["base_prefactors"],
         state["mesh_mode_energies_mev"],
@@ -906,6 +993,7 @@ def accumulate_incoherent_multiphonon_direction_block(direction_indices: np.ndar
         q2_max=float(np.max(state["q_grid_ang_inv"])) ** 2,
         row_threads=int(state.get("multiphonon_row_threads", 1)),
         convolution=state.get("multiphonon_convolution", "fft"),
+        include_first=False,
     )
     sqe_multiphonon_approx = np.zeros((state["num_q"], state["num_e"]), dtype=float)
     sqe_multiphonon_gain = np.zeros_like(sqe_multiphonon_approx) if emit_gain else None
@@ -915,12 +1003,11 @@ def accumulate_incoherent_multiphonon_direction_block(direction_indices: np.ndar
     projected_u2 = np.einsum("di,aij,dj->da", directions, thermal_mats, directions, optimize=True)
     sigma_total_scale = state["multiphonon_sigma_total_scale"]
     total_num_dirs = state["num_total_dirs"]
-    multiphonon_orders = order_tables[:, :, 1:, :]
     # Order n >= 2 is weighted by Poisson(2W; n) = (2W)^n/n! e^{-2W}, with
     # 2W = Q^2 (u_hat . U . u_hat), times the unit-area shapes from the
     # precompute. This equals (Q^2)^n/n! e^{-Q^2 u^2} (u^2)^n, but the log
     # weight is <= 0, so nothing overflows at high Q.
-    n_orders = multiphonon_orders.shape[2]
+    n_orders = orders_c.shape[2]
     order_numbers = np.arange(2, 2 + n_orders, dtype=float)
     log_factorials = np.array(
         [math.lgamma(int(n) + 1) for n in order_numbers], dtype=float
@@ -928,15 +1015,9 @@ def accumulate_incoherent_multiphonon_direction_block(direction_indices: np.ndar
 
     # A chunk of Q rows is deposited as one (rows x d*a*o) @ (d*a*o x e)
     # matrix product. Rows with q ~ 0 have zero row_scale.
-    n_e_out = multiphonon_orders.shape[3]
-    orders_c = np.ascontiguousarray(multiphonon_orders)
+    n_e_out = orders_c.shape[3]
     kernel_matrix = orders_c.reshape(-1, n_e_out)
     # The gain side reuses the same weights with the gain-window orders.
-    gain_orders_c = (
-        np.ascontiguousarray(order_tables_gain[:, :, 1:, :])
-        if sqe_multiphonon_gain is not None
-        else None
-    )
     gain_kernel_matrix = (
         gain_orders_c.reshape(-1, n_e_out)
         if gain_orders_c is not None

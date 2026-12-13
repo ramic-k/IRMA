@@ -236,11 +236,12 @@ convolution_method direct /
 
 Without the card the orders are computed by FFT. The FFT is fast, but its
 rounding error is about 1e-16 of the largest value of each order, so values
-further below an order's peak come out as noise or zero. `direct` sums the
-convolutions directly, so every value of S(α,β) is exact, down to the far
-tails, at five to nine times the cost of this step. In the graphite,
-beryllium and BeO validation cases both give the same stored values above
-1e-16 and the same cross sections after NJOY. The GUI offers the choice as
+further below an order's peak can come out as noise or zero. Choose
+`direct` when the tails matter, or when the window is narrow enough that
+weight can leave it and return at a later order. Direct summation can
+take longer, especially for broad one-phonon spectra. In the graphite,
+beryllium and BeO validation cases both gave the same cross sections
+after NJOY to the printed precision. The GUI offers the choice as
 **Multiphonon convolution**; details are in the
 [input reference](input-reference.md#card-6h-multiphonon-convolution-inelastic_mode12-optional).
 

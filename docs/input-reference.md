@@ -320,13 +320,15 @@ computed; without it, `fft`.
   largest value of each order, so values further below an order's peak come
   out as noise or zero, and each order is cut at the top of the energy grid
   before the next is built from it.
-- `direct`: the convolutions are summed directly, so every value is exact,
-  down to the far tails of S(α,β). It costs five to nine times as long in
-  this step (graphite validation deck: 275 s against 32 s on 14 workers).
+- `direct` sums nonnegative products to preserve small positive values in
+  the tails. It also retains contributions outside the requested energy
+  window that can return in a later order. Large sums are grouped into
+  matrix products. The speed depends on the grid, order and BLAS library.
+  The [theory page](theory.md#multiphonon-via-self-convolution-on-a-work-grid)
+  describes the end trimming and floating-point limits.
 
-In the graphite, beryllium and BeO validation cases the two give the same
-stored values above 1e-16 and the same cross sections after NJOY
-([validation methodology](validation/methodology.md#fft-and-direct-multiphonon-orders)).
+In the [graphite, beryllium and BeO validation cases](validation/methodology.md#fft-and-direct-multiphonon-orders),
+the two methods gave the same processed cross sections to the printed precision.
 
 #### Extinction card: crystalline extinction (optional)
 

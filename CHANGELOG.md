@@ -5,6 +5,12 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Card 6h `convolution_method direct /` in modes 1 and 2 now groups long
+  nonnegative convolution sums into matrix products. This can shorten the
+  multiphonon step without changing its energy grid or order. The grouping
+  can change the last digits. A one-sided seed now keeps its last
+  in-window contribution and stops cleanly when it leaves the window.
+  FFT remains the default.
 - endf-parserpy 0.18 and 0.19 are allowed (cap `<0.20`, was `<0.18`). The
   weekly dependency check ran the full suite, including the byte-for-byte
   reference-tape tests, with 0.18.0 and with 0.19.0, and both passed.

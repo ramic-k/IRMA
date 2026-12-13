@@ -570,7 +570,7 @@ class EndfFormMixin:
             conv_row, text="FFT (fast)", variable=self.nc_convolution_var,
             value="fft").pack(side=tk.LEFT, padx=(0, 8))
         ttk.Radiobutton(
-            conv_row, text="Direct (exact tails)",
+            conv_row, text="Direct (positive sums)",
             variable=self.nc_convolution_var,
             value="direct").pack(side=tk.LEFT, padx=(0, 4))
         InfoLabel(conv_row, "Multiphonon Convolution",
@@ -579,9 +579,10 @@ class EndfFormMixin:
                   "below the peak of each order are rounding noise or zero. "
                   "In the validation cases this does not change the cross "
                   "sections NJOY computes from the file.\n\n"
-                  "Direct: every value of the scattering law is exact, "
-                  "including the far tails. Several times slower: about five "
-                  "times on the graphite validation deck."
+                  "Direct uses nonnegative sums to preserve tiny tails. "
+                  "It keeps contributions that leave the energy window "
+                  "and return in later orders. The extra time depends "
+                  "on the grid, order and numerical libraries."
                   ).pack(side=tk.LEFT)
 
         # BORN corrections row
